@@ -99,6 +99,15 @@ impl Made {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Made::lock`] if no other thread holds it now; `None` if one does.
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -906,6 +915,26 @@ const COPIED_GRACE: u64 = 4;
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
 
+/// Whether a slot's table stamp ([`HostHeap::tabled`]: the frame a draw's
+/// table last showed it, plus one, in 31 bits; 0 never) is later than frame
+/// `cutoff`, seen from frame `frame`. A stamp without [`TABLED_READ`] counts
+/// too (a table showed the slot; whether the shader read it then is not
+/// known): the answer errs toward "used". For slot eviction
+/// (`crate::resource::slot_evict`; memory stack by skornuta,
+/// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    if stamp == 0 {
+        return false;
+    }
+    let mask = !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & mask;
+    let cut = (cutoff as u32).wrapping_add(1) & mask;
+    let age = now.wrapping_sub(stamp) & mask;
+    let limit = now.wrapping_sub(cut) & mask;
+    age < limit
+}
+
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
 /// them through a table.
@@ -987,22 +1016,48 @@ impl TextureQueue {
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+        for (&index, w) in &self.slots {
+            let sampled_wake = w.due > frame
+                && self.held.get(&index) == Some(&w.write)
+                && crate::sampled::sampled_lately(index, 24) == Some(true);
+            if w.due > frame && !sampled_wake {
+                continue;
+            }
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
             class.push((w.written, index, w.write));
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let need = max.saturating_sub(order.len());
+        if need > 0 && !fresh.is_empty() {
+            let mut hot = Vec::new();
+            fresh.retain(|&(written, index, write)| {
+                if crate::sampled::sampled_lately(index, 60) == Some(true) {
+                    hot.push((written, index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !hot.is_empty() {
+                hot.sort_unstable_by(newest_first);
+                for (_, index, write) in hot.into_iter().take(max.saturating_sub(order.len())) {
+                    order.push((index, write));
+                }
+            }
+            if order.len() < max && !fresh.is_empty() {
+                fresh.sort_unstable_by(newest_first);
+                let (mut new, mut old) = (0, fresh.len());
+                while new < old && order.len() < max {
+                    order.push((fresh[new].1, fresh[new].2));
+                    new += 1;
+                    if new < old && order.len() < max {
+                        old -= 1;
+                        order.push((fresh[old].1, fresh[old].2));
+                    }
+                }
             }
         }
         order.truncate(max);
@@ -2532,8 +2587,56 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// For `crate::resource::slot_evict` (`VICTORY_SLOT_EVICT=1`): every slot
+    /// showing one of the host textures `raws`, as `(index, raw, safe, lately, indexed)`.
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+    ) -> Vec<(u32, usize, bool, bool, bool)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let raw = {
+                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                };
+                raws.contains(&raw).then(|| {
+                    let i = i as u32;
+                    let title = i < self.count && !self.sampler;
+                    let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
+                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
+                })
+            })
+            .collect()
+    }
+
+    /// Title slot `index`, picked by index, was put back to neutral by slot
+    /// eviction and a shader has read it since (`crate::sampled`): queued again.
+    pub(crate) fn texture_slot_sampled_again(&self, index: u32) {
+        let frame = crate::frame::current();
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .written(index, frame, 0, false);
+    }
+
+    /// Title slot `index` goes back to neutral at once for `crate::resource::slot_evict`.
+    /// Returns `None` if another thread holds the slot's lock.
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+        let _made = self.made.try_lock(index)?;
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return Some(false);
+        }
+        self.texture_slot_here(index);
+        self.unmake(index);
+        Some(true)
+    }
+
+    /// Makes host slot `index` neutral/null again, as it is before its view is
+    /// made. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -2543,14 +2646,17 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -2791,17 +2897,19 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` (a dynamic one) from `view`; a null view if the
+    /// Makes slot `index` (a dynamic one) from `view`; a neutral/null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        let stand_in = if kept.is_none() {
+            neutral_for(view, self.at(index))
+        } else {
+            None
+        };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().or(stand_in));
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3369,14 +3477,16 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
+            let stand_in = if kept.is_none() && !self.sampler {
+                neutral_for(&view, self.at(index))
+            } else {
+                None
+            };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);

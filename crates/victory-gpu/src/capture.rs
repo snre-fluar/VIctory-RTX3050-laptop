@@ -3,7 +3,12 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -14,6 +19,65 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
     FOLDER
         .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
         .as_ref()
+}
+
+/// A queued present may ask about an earlier frame after the next request arrives.
+#[derive(Default)]
+struct RequestedFrames {
+    frames: Mutex<BTreeSet<u64>>,
+    latest: AtomicU64,
+}
+
+impl RequestedFrames {
+    fn consume(&self, marker: &Path, presented: u64) -> io::Result<Option<u64>> {
+        match std::fs::remove_file(marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        // Commands for presented + 1 may already be recording.
+        let frame = presented + 2;
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).insert(frame);
+        self.latest.fetch_max(frame, Ordering::Release);
+        Ok(Some(frame))
+    }
+
+    fn contains(&self, frame: u64) -> bool {
+        let latest = self.latest.load(Ordering::Acquire);
+        if latest == 0 || frame > latest {
+            return false;
+        }
+        frame == latest || self.frames.lock().unwrap_or_else(|e| e.into_inner()).contains(&frame)
+    }
+}
+
+static REQUESTS: RequestedFrames = RequestedFrames {
+    frames: Mutex::new(BTreeSet::new()),
+    latest: AtomicU64::new(0),
+};
+
+pub(crate) fn poll_request(presented: u64) {
+    static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let marker = MARKER.get_or_init(|| {
+        if crate::switch::on("VICTORY_CAPTURE_ON_REQUEST") {
+            folder().map(|dir| dir.join("next-frame.request"))
+        } else {
+            None
+        }
+    });
+    let Some(marker) = marker else { return };
+    static NEXT_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut next = NEXT_POLL.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if next.is_some_and(|due| now < due) {
+        return;
+    }
+    *next = Some(now + Duration::from_millis(250));
+    match REQUESTS.consume(marker, presented) {
+        Ok(Some(frame)) => tracing::info!(frame, "capturing the requested frame"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(path = ?marker, %error, "capture request could not be consumed"),
+    }
 }
 
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
@@ -152,7 +216,8 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some()
+        && (n.is_power_of_two() || listed(n) || REQUESTS.contains(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.

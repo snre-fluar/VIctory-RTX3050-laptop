@@ -71,19 +71,28 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
-/// Whether textures are made this way: the switch
-/// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
-/// zeros from, and drops writes to, levels without memory (tiled resources
-/// tier 2).
+/// Whether textures are made this way: automatic for adapters with a DXGI
+/// budget up to 8 GiB, unless `VICTORY_LEVELS_ON_DEMAND=0`; `=1` opts in on
+/// larger adapters too. Requires a card that reads zeros from, and drops
+/// writes to, levels without memory (tiled resources tier 2).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
-            return false;
-        }
         let Some(host) = host() else {
             return false;
         };
+        let requested = std::env::var("VICTORY_LEVELS_ON_DEMAND").ok();
+        let wanted = match requested.as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            Some("auto") | None => host
+                .video_memory()
+                .is_some_and(|[budget, ..]| budget <= (8u64 << 30)),
+            Some(_) => false,
+        };
+        if !wanted {
+            return false;
+        }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: a plain query into a struct of its own size.
         let asked = unsafe {
@@ -99,7 +108,7 @@ pub(crate) fn wanted() -> bool {
             tier,
             on,
             floor_kb = floor() >> 10,
-            "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND=1)"
+            "host copies of title textures take the card's memory level by level"
         );
         on
     })

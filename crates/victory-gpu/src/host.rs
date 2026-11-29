@@ -182,6 +182,39 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+/// [`vram_keep`] around the texture queue's line `line` (`crate::resource::room_line`)
+/// instead of a fixed 88%: while what is in use is under 97% of `line`, none
+/// but ten minutes go; past it, enough to come down to 94% of `line`.
+pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 5_000;
+    const SHORT_MS: u64 = 1_500;
+    const SIX_GIB: u64 = 6 << 30;
+    if budget == 0 || line == 0 {
+        return (IDLE_MS, u64::MAX);
+    }
+    if budget <= SIX_GIB {
+        let high = line / 100 * 95;
+        let low = line / 100 * 88;
+        if used < high {
+            (KEPT_MS, u64::MAX)
+        } else if used < budget {
+            (IDLE_MS, used - low)
+        } else {
+            (1_000, used - (line / 100 * 84))
+        }
+    } else {
+        let low = line / 100 * 94;
+        if used < line / 100 * 97 {
+            (KEPT_MS, u64::MAX)
+        } else if used < budget / 100 * 95 {
+            (IDLE_MS, used - low)
+        } else {
+            (SHORT_MS, used - low)
+        }
+    }
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -9347,6 +9380,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            crate::resource::slot_evict_line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -9462,6 +9496,27 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
+                crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+            {
+                let weighed = used.saturating_sub(blocks) + buffers + targets;
+                tracing::info!(
+                    "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
+                     card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
+                     {line} MB ({effective} MB after face headroom) of a budget of {budget} MB (filled texture copies {filled} MB)"
+                );
+            }
+            let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
+            let [allow, explicit, no_memory, allowance_off, filled, whole] =
+                crate::resource::first_upload_reasons();
+            if first_full + allow + explicit + no_memory + allowance_off + filled + whole > 0 {
+                tracing::info!(
+                    "first host textures admitted just over the room line in the last 5 seconds: {first_full}; \
+                     first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, \
+                     {no_memory} without memory info, {allowance_off} with the allowance off, \
+                     {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -9786,6 +9841,7 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let sampled_copied = crate::sampled::on_present(self, list, frame);
             crate::streamline::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
@@ -9807,6 +9863,9 @@ impl Host {
                     0
                 }
             };
+            if sampled_copied {
+                crate::sampled::sent(flown, frame);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -9838,7 +9897,11 @@ impl Host {
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            let black = probe.is_some_and(|b| crate::capture::black(&b));
+            drop(presenter);
+            crate::sampled::wake_pending();
+            #[cfg(feature = "diagnostics")]
+            return Some(black);
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
@@ -10204,6 +10267,16 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Non-blocking check whether the main direct-queue fence has reached `value`.
+    pub(crate) fn fence_reached(&self, value: u64) -> bool {
+        if value == 0 {
+            return true;
+        }
+        // SAFETY: `self.fence` lives as long as `Host`.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        completed != u64::MAX && completed >= value
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect

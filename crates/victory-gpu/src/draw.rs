@@ -835,6 +835,63 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Slots with no host texture at all admitted just over the normal room line.
+pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
+
+fn first_upload_window_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5000)
+            .max(1)
+    })
+}
+
+fn first_upload_window_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .saturating_mul(1 << 20)
+    })
+}
+
+static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+
+fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    let now = crate::host::now_ms() / first_upload_window_ms();
+    let cap = first_upload_window_cap(memory, reserve);
+    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    first_upload_spend(&mut window, now, bytes, cap)
+}
+
+fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
+    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EXPLICIT.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some()) {
+        first_upload_window_bytes()
+    } else {
+        crate::resource::first_upload_headroom(memory, reserve)
+    }
+}
+
+fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
+    if window.0 != now || now.wrapping_sub(window.0) > 1 {
+        *window = (now, if bytes <= cap { bytes } else { 0 });
+        return bytes <= cap;
+    }
+    let spent = window.1.saturating_add(bytes);
+    if spent <= cap {
+        window.1 = spent;
+        true
+    } else {
+        false
+    }
+}
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -1876,6 +1933,20 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_SAMPLED {
+                    // Ours: where shaders mark the resource heap slots they sample.
+                    if let Some(gpu) = crate::sampled::gpu() {
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2790,7 +2861,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3007,10 +3078,18 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            let mut placed_len = 1u64;
+            let mut is_texture = false;
+            let mut first_upload = false;
+            let held = heap.handle(index).and_then(crate::descriptor::view);
+            if let Some(View::Placed(false, resource, desc)) = &held
+                && resource[0] != 1
+            {
+                is_texture = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                placed_len = len;
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -3032,56 +3111,72 @@ impl State {
                     }
                     partly = Some(mapped);
                 }
+            } else if let Some(View::Shader(object, _)) = &held
+                && let Some(len) = crate::resource::object_texture_bytes(*object as This)
+            {
+                placed_len = len.max(1);
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
+            if let Some(View::Shader(object, _)) = held
                 && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
             {
-                host.texture_slot_done(index, write, None);
-                continue;
+                if !crate::resource::title_fills(object as This) {
+                    host.texture_slot_done(index, write, None);
+                    continue;
+                }
+                is_texture = true;
+                placed_len = crate::resource::texture_bytes(object as This).unwrap_or(1);
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
             // Not so a slot already made from this very view: its host
             // texture exists, and uploading it again takes none of the
-            // card's memory. It was refused all the same, so a texture the
-            // title filled after its first upload kept its empty host copy
-            // from the moment the card reached the line, which is the first
-            // world frame in eight launches of nine: the same slots were
-            // found changed again at every pass and never uploaded (run
-            // 179: 33,000 such findings), and the main character's face
-            // had its colour only in the launches that entered the world
-            // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
-            // before.
-            if !room {
+            // card's memory.
+            if !room && is_texture {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
-                    refused += 1;
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
+                    let reserve = placed_len;
+                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                    first_upload = visible
+                        && crate::resource::room_for_first_upload(memory, reserve)
+                        && first_upload_reserve(reserve, memory, reserve);
+                    if !first_upload {
+                        refused += 1;
+                        if full_card_pass() {
+                            // Held back for the frames of about four seconds
+                            // (`most`), or until the card has room; the pass
+                            // goes on, within a count that bounds one pass.
+                            host.texture_slot_held(index, write, frame + most);
+                            if refused > 1024 {
+                                break;
+                            }
+                        } else if refused > 256 {
                             break;
                         }
-                    } else if refused > 256 {
-                        break;
+                        continue;
                     }
-                    continue;
-                }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(250) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            bytes = reserve,
+                            "a first host texture was admitted just over the room line (black face fix)"
+                        );
+                    }
+                } else {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
@@ -3295,7 +3390,7 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            let memory = if again.is_none() && heap_recheck() {
+            let staged_memory = if again.is_none() && heap_recheck() {
                 crate::texture::staged_memory(resource)
             } else {
                 None
@@ -3303,13 +3398,14 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                memory = crate::host::host().and_then(|h| h.video_memory());
+                room = crate::resource::room(memory);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            match memory {
+            match staged_memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
@@ -5298,5 +5394,35 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod first_upload_window_tests {
+    use super::first_upload_spend;
+
+    #[test]
+    fn small_first_uploads_share_the_window_by_their_own_bytes() {
+        let cap = 128 << 20;
+        let mut window = (7, 0);
+        assert!(first_upload_spend(&mut window, 7, 12 << 10, cap));
+        assert!(first_upload_spend(&mut window, 7, 217 << 10, cap));
+        let spent = (12 + 217) << 10;
+        assert_eq!(window, (7, spent));
+        assert!(first_upload_spend(&mut window, 7, 64 << 20, cap));
+        let spent = spent + (64 << 20);
+        assert!(!first_upload_spend(&mut window, 7, 64 << 20, cap));
+        assert_eq!(window, (7, spent));
+        assert!(first_upload_spend(&mut window, 7, 1 << 20, cap));
+    }
+
+    #[test]
+    fn refused_first_upload_starts_new_window_at_zero() {
+        let cap = 1 << 20;
+        let mut window = (7, 1 << 20);
+        assert!(!first_upload_spend(&mut window, 8, 2 << 20, cap));
+        assert_eq!(window, (8, 0));
+        assert!(first_upload_spend(&mut window, 8, 12 << 10, cap));
+        assert_eq!(window, (8, 12 << 10));
     }
 }

@@ -53,14 +53,15 @@ $settings = @{
     # Fast cool_fox pareto-residency engine set (Series S / NVIDIA verified baseline).
     VICTORY_AMBIENT = '1.2'; VICTORY_AMBIENT_FLOOR = '1.2'; VICTORY_SHADOW_LIFT = '1.2'
     VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_MOST = '2'
-    VICTORY_TEXTURE_NO_WAIT = '0'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '0'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'
-    VICTORY_CARD_AWAKE = '1'; VICTORY_SHOW_AFTER = '1'
+    VICTORY_CARD_AWAKE = '0'; VICTORY_SHOW_AFTER = '1'
     # Keep safe speed ports on, but keep Port 2/5 (DESCRIPTORS/CBV) off to avoid black-face fallback misses.
     VICTORY_PORT_CONSTANTS = '1'; VICTORY_PORT_DESCRIPTORS = '0'
     VICTORY_PORT_CBV = '0'; VICTORY_PORT_GUARD = '1'; VICTORY_PORT_JOURNAL = '1'
-    VICTORY_LEVELS_ON_DEMAND = '1'; VICTORY_CARD_BUFFERS_MIN_MB = '1'
+    VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_CARD_BUFFERS_MIN_MB = '1'
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '1'; VICTORY_SAMPLED_EVICT = '1'
     # Scrub NaN/Inf in pixel shader colour exports and float image stores (fixes black blobs/white blowouts).
     VICTORY_NAN_SCRUB = '1'
     # Brief wait once per new pipeline without multi-second frame stalls.
@@ -114,9 +115,9 @@ if ($lowRam -and -not $lowVram) {
 
 if ($lowVram) {
     # 4-6 GB VRAM laptops (e.g. RTX 3050 4 GB): 1080p output with 0.5x own upscaler,
-    # cap streamed textures at 512px (LEVELS_ON_DEMAND=0), keep BAR windows off (0) so local
-    # VRAM isn't spilled to shared RAM, keep 384 MB card buffers so resource::room() stays open
-    # for textures, and stage up to 256 MB / 500 ms per frame so textures stream without stalling.
+    # auto on-demand mip levels + slot/sampled eviction (with 512px max dim fallback), keep BAR windows
+    # off (0) so local VRAM isn't spilled to shared RAM, keep 384 MB card buffers so resource::room()
+    # stays open for textures, and stage up to 256 MB / 500 ms per frame so textures stream smoothly.
     $settings.VICTORY_DISPLAY_MODE = '1920x1080'
     $settings.VICTORY_OWN_UPSCALER = '1'
     $settings.VICTORY_RENDER_SCALE = '0.5'
@@ -124,7 +125,7 @@ if ($lowVram) {
     $settings.VICTORY_TEXTURE_MAX_DIM = '512'
     $settings.VICTORY_CARD_BUFFERS_MB = '384'
     $settings.VICTORY_WINDOWS_BAR_MB = '0'
-    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '93'
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '90'
     $settings.VICTORY_TEXTURE_STAGE_MB = '256'
     $settings.VICTORY_TEXTURE_STAGE_MS = '500'
     $settings.VICTORY_EARLY_TEXTURES_MS = '20'

@@ -426,6 +426,11 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).blocks_bytes().saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Largest contiguous free range currently inside the texture pool blocks.
+pub(crate) fn texture_widest_free() -> u64 {
+    lock(&TEXTURES).blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0)
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {

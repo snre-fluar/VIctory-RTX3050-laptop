@@ -93,6 +93,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
+        // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
+        // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
+        if victory_shader::emit::sampled_marks_on() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
+            bytes.push(0);
+        }
         bytes.extend_from_slice(b"HALF_VIEWS=1");
         bytes
     });
@@ -169,14 +176,24 @@ fn cached(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
+            if !victory_shader::emit::sampled_marks_on()
+                && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED)
+            {
+                tracing::debug!(
+                    path = %path.display(),
+                    "shader cache entry carries SLOT_SAMPLED while VICTORY_SAMPLED_MARKS=0; translating again"
+                );
+                let _ = std::fs::remove_file(&path);
             } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+                let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+                    (&MISSES, "translated and cached")
+                } else {
+                    (&HITS, "from the cache")
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(path = %path.display(), "shader {what}");
+                return Ok(shader);
+            }
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
