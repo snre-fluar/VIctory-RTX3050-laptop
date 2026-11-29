@@ -64,8 +64,6 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
-    } else if has(b"CS_UpdateHistory") || has(b"CS_Reflections") || has(b"CS_Specular") {
-        Some(Role::Specular)
     } else {
         None
     }
@@ -636,7 +634,7 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"CS_UpdateHistory_571f8b2c"), Some(Role::Specular));
+        assert_eq!(role(b"CS_UpdateHistory_571f8b2c"), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 
