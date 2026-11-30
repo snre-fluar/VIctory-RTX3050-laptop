@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_F1, VK_F3, VK_LEFT, VK_RIGHT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -45,18 +45,33 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
+/// A key was pressed since the last call, with one of our windows in front.
+fn pressed(vk: i32, down_before: &AtomicBool) -> bool {
     // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
+    let down = unsafe { GetAsyncKeyState(vk) } < 0;
+    if down_before.swap(down, Ordering::Relaxed) || !down {
         return false;
     }
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// The F1 frame-generation controls from the reference menu, kept here with
+/// the existing overlay renderer so they are available in release builds too.
+fn menu_key(vk: i32) -> bool {
+    static F1: AtomicBool = AtomicBool::new(false);
+    static ESC: AtomicBool = AtomicBool::new(false);
+    static LEFT: AtomicBool = AtomicBool::new(false);
+    static RIGHT: AtomicBool = AtomicBool::new(false);
+    match vk {
+        v if v == i32::from(VK_F1) => pressed(v, &F1),
+        v if v == i32::from(VK_ESCAPE) => pressed(v, &ESC),
+        v if v == i32::from(VK_LEFT) => pressed(v, &LEFT),
+        v if v == i32::from(VK_RIGHT) => pressed(v, &RIGHT),
+        _ => false,
+    }
 }
 
 /// Seven rows of five dots, the leftmost the highest bit.
@@ -175,6 +190,7 @@ struct Counters([u64; COUNTERS]);
 const COUNTERS: usize = 11;
 
 impl Counters {
+    #[cfg(feature = "diagnostics")]
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
         use crate::copystat::{C, peek};
@@ -195,6 +211,7 @@ impl Counters {
     }
 
     /// What came since `before`, per frame.
+    #[cfg(feature = "diagnostics")]
     fn since(self, before: Counters, frames: f64) -> [f64; COUNTERS] {
         let mut out = [0.0; COUNTERS];
         for (i, out) in out.iter_mut().enumerate() {
@@ -202,6 +219,17 @@ impl Counters {
             *out = if is >= was { is - was } else { is } as f64 / frames;
         }
         out
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl Counters {
+    fn now() -> Counters {
+        Counters::default()
+    }
+
+    fn since(self, _: Counters, _: f64) -> [f64; COUNTERS] {
+        [0.0; COUNTERS]
     }
 }
 
@@ -213,8 +241,33 @@ fn generated(fps: f64, per: u32) -> String {
     }
 }
 
+/// The frame-generation row of the reference F1 menu. It remains intentionally
+/// compact here: this branch did not carry the reference menu's unrelated
+/// save, launcher and controller subsystems.
+fn framegen_menu(wanted: u32) -> Vec<String> {
+    let selected = match wanted {
+        0 => "OFF",
+        2 => "2X",
+        3 => "3X",
+        4 => "4X",
+        5 => "5X",
+        _ => "6X",
+    };
+    let state = if crate::streamline::framegen_live() { "READY" } else { "RESTART REQUIRED" };
+    vec![
+        "SETTINGS - F1 FRAME GENERATION".to_owned(),
+        format!("FRAME GENERATION - {selected}"),
+        "LEFT RIGHT - OFF 2X 3X 4X 5X 6X".to_owned(),
+        format!("BACKEND - {}", crate::streamline::framegen_kind().unwrap_or("NOT READY")),
+        format!("STATUS - {state}"),
+        "ADDS FRAMES BETWEEN GAME FRAMES".to_owned(),
+        "ESC - CLOSE".to_owned(),
+    ]
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
+#[cfg(feature = "diagnostics")]
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (working, private) = crate::copystat::process_memory();
@@ -233,6 +286,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
     ]
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn text(_: &[f64; COUNTERS], _: f64, _: f64, _: f64, _: &Host) -> Vec<String> {
+    vec!["F3 STATS NEEDS THE DIAGNOSTICS BUILD".to_owned()]
 }
 
 /// The buffers of a box that size and format.
@@ -304,6 +362,9 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// F1's frame-generation controls. The reference menu has this as one
+    /// row; this checkout keeps it in the already-present overlay renderer.
+    menu: bool,
 }
 
 impl Panel {
@@ -320,14 +381,41 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            menu: false,
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
+        static F3: AtomicBool = AtomicBool::new(false);
+        if pressed(i32::from(VK_F3), &F3) {
             shown().fetch_xor(true, Ordering::Relaxed);
+        }
+        if menu_key(i32::from(VK_F1)) {
+            self.menu = true;
+            self.changed = true;
+        }
+        if self.menu && menu_key(i32::from(VK_ESCAPE)) {
+            self.menu = false;
+            self.changed = true;
+        }
+        if self.menu {
+            let wanted = crate::streamline::framegen_wanted_now();
+            let next = if menu_key(i32::from(VK_LEFT)) {
+                match wanted { 0 => 6, 2 => 0, n => n - 1 }
+            } else if menu_key(i32::from(VK_RIGHT)) {
+                match wanted { 0 => 2, n if n >= 6 => 0, n => n + 1 }
+            } else {
+                wanted
+            };
+            if next != wanted {
+                crate::streamline::set_framegen(next);
+                self.changed = true;
+            }
+            self.lines = framegen_menu(next);
+            self.changed = true;
+            return;
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
@@ -368,11 +456,12 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if (!self.menu && !shown().load(Ordering::Relaxed)) || self.lines.is_empty() || self.failed {
             return;
         }
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {

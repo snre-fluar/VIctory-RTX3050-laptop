@@ -1947,6 +1947,12 @@ fn framegen_wanted() -> u32 {
     }
 }
 
+/// The setting selected in the F1 frame-generation row: off (0), or the
+/// requested number of shown frames per rendered frame (2 through 6).
+pub(crate) fn framegen_wanted_now() -> u32 {
+    framegen_wanted()
+}
+
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {

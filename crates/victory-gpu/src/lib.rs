@@ -88,6 +88,7 @@ mod shadow;
 mod tiles;
 #[cfg(windows)]
 mod external;
+mod fast;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;

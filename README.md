@@ -11,6 +11,8 @@ Windows 10/11 x64, an AVX2 CPU, a Direct3D 12 GPU with Shader Model 6.6 and mesh
 ### Build
 
 ```powershell
+git clone https://github.com/snre-fluar/VIctory-RTX3050-laptop.git
+cd VIctory-RTX-3050-laptop
 cargo build --release --bin victory
 
 # Optional diagnostics build:
@@ -33,7 +35,8 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 ```
 
 Optional overrides on `scripts\play-nvidia.ps1`:
-- `-RenderScale '0.67'` (720p internal) or `'1.0'` (1080p) for sharper shadows at lower FPS (default on 4 GB VRAM: `'0.5'` with `VICTORY_OWN_UPSCALER=1`).
+- `-RenderScale '0.67'` (720p internal) or `'1.0'` (1080p) for sharper shadows at lower FPS (default on 4 GB VRAM: `'0.5'`).
+- On a 4–6 GB RTX laptop, the default enables DLSS Super Resolution plus AMD FSR 3 frame generation at 2×. The launcher downloads the vendor runtime DLLs on first use. This can substantially increase **displayed** FPS, but does not increase simulation/input FPS and may add interpolation artifacts; use `-NoFrameGeneration` (or `-OwnUpscaler`) to disable it.
 - `-Build diag` to launch `target\diag\victory.exe`.
 - `-RayTracing` to keep ray-tracing passes enabled (disabled by default via `scripts\rt_off_hashes.txt` and `VICTORY_BVH_MISS=1`).
 

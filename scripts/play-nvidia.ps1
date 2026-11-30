@@ -5,6 +5,7 @@
 # -RenderScale     internal render scale (default '' = native Series S dynamic temporal upscaler; e.g. '0.5' for extra FPS)
 # -UseFsr          use AMD FSR4 instead of the title's own temporal upscaler on Series S (heavier & falls back to NewBE on NVIDIA)
 # -OwnUpscaler     use title's own temporal upscaler instead of FSR (enabled automatically on Series S NVIDIA unless -UseFsr)
+# -NoFrameGeneration disable the RTX 30-compatible DLSS SR + AMD FSR 3 frame-generation path
 # -SmoothMotion    run victory_sm.exe copy instead of victory.exe (RTX 40/50 only)
 # -SeriesX         use Series X profile instead of Series S (heavier on 4 GB VRAM)
 # -Safe            without thin lists / join parts / upload ahead (troubleshooting)
@@ -18,6 +19,7 @@ param(
     [string]$RenderScale = '',
     [switch]$OwnUpscaler,
     [switch]$UseFsr,
+    [switch]$NoFrameGeneration,
     [switch]$SmoothMotion,
     [switch]$SeriesX,
     [switch]$Safe,
@@ -53,7 +55,7 @@ $settings = @{
     # Fast cool_fox pareto-residency engine set (Series S / NVIDIA verified baseline).
     VICTORY_AMBIENT = '1.2'; VICTORY_AMBIENT_FLOOR = '1.2'; VICTORY_SHADOW_LIFT = '1.2'
     VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_MOST = '2'
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '0'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_INDIRECT_MERGE = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'
     VICTORY_CARD_AWAKE = '0'; VICTORY_SHOW_AFTER = '1'
@@ -123,13 +125,30 @@ if ($lowVram) {
     $settings.VICTORY_RENDER_SCALE = '0.5'
     $settings.VICTORY_LEVELS_ON_DEMAND = '0'
     $settings.VICTORY_TEXTURE_MAX_DIM = '512'
-    $settings.VICTORY_CARD_BUFFERS_MB = '384'
+    $settings.VICTORY_CARD_BUFFERS_MB = '448'
     $settings.VICTORY_WINDOWS_BAR_MB = '0'
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = '90'
     $settings.VICTORY_TEXTURE_STAGE_MB = '256'
     $settings.VICTORY_TEXTURE_STAGE_MS = '500'
     $settings.VICTORY_EARLY_TEXTURES_MS = '20'
     $settings.VICTORY_BAKE_TEXTURES_MS = '2500'
+
+    # RTX 3050 supports DLSS Super Resolution but not NVIDIA DLSS Frame
+    # Generation.  FSR 3 can interpolate the already-upscaled output on this
+    # card, which is the one available way to materially raise displayed FPS
+    # while the title is CPU/submission-bound.  It needs DLSS to own the
+    # title's upscaling path and the SDK DLLs are fetched below on first use.
+    # The title must use its FidelityFX route for DLSS to replace the
+    # upscaling dispatch.  An explicit -OwnUpscaler is therefore also an
+    # explicit preference for the non-frame-generation fallback.
+    if (-not $NoFrameGeneration -and -not $OwnUpscaler) {
+        $settings.VICTORY_OWN_UPSCALER = '0'
+        $settings.VICTORY_DLSS = '1'
+        $settings.VICTORY_DLSS_MODE = 'ultraperformance'
+        $settings.VICTORY_FSR_FRAMEGEN = '1'
+        $settings.VICTORY_FRAMEGEN_X = '2'
+        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+    }
 }
 
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
@@ -147,10 +166,23 @@ if ($Build -eq 'diag' -and -not $settings.ContainsKey('VICTORY_D3D12_DRED')) {
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
+
+# The NVIDIA and AMD runtime DLLs are deliberately not committed.  Retrieve
+# them from their vendors only when the low-VRAM frame-generation preset needs
+# them; each helper validates what it installs.
+if ($settings.VICTORY_FSR_FRAMEGEN -eq '1') {
+    $streamline = Join-Path $PSScriptRoot '..\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll'
+    $fidelityFx = Join-Path $PSScriptRoot '..\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll'
+    if (-not (Test-Path $streamline)) { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
+    if (-not (Test-Path $fidelityFx)) { & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1') }
+    $settings.VICTORY_STREAMLINE_DIR = (Split-Path $streamline)
+    $settings.VICTORY_FIDELITYFX_DIR = (Split-Path $fidelityFx)
+}
 $disp = if ($settings.VICTORY_DISPLAY_MODE) { $settings.VICTORY_DISPLAY_MODE } else { 'default' }
 $scaleShown = if ($settings.VICTORY_RENDER_SCALE) { $settings.VICTORY_RENDER_SCALE } else { 'default' }
 $upShown = if ($settings.VICTORY_OWN_UPSCALER -eq '1') { 'own' } elseif ($SeriesX) { 'series-x' } else { 'fsr4' }
-Write-Host "VIctory ($Build): NVIDIA VRAM=${vramMb}MB RAM=${ramGb}GB lowVram=$lowVram lowRam=$lowRam display=$disp scale=$scaleShown upscaler=$upShown"
+$fgShown = if ($settings.VICTORY_FSR_FRAMEGEN -eq '1') { 'FSR3 2x (DLSS SR)' } else { 'off' }
+Write-Host "VIctory ($Build): NVIDIA VRAM=${vramMb}MB RAM=${ramGb}GB lowVram=$lowVram lowRam=$lowRam display=$disp scale=$scaleShown upscaler=$upShown framegen=$fgShown"
 
 if ($SmoothMotion) {
     $sm = Join-Path (Split-Path $victory) 'victory_sm.exe'
