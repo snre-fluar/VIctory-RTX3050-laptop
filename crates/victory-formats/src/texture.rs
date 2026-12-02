@@ -312,7 +312,7 @@ impl Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
-        let mut mips = vec![];
+        let mut mips = Vec::with_capacity(d.mips as usize);
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
@@ -420,7 +420,6 @@ impl Layout {
                 fixed[0] /= b[0] / BLOCK_256_2D[2][0];
                 fixed[1] /= b[1] / BLOCK_256_2D[2][1];
             }
-            let mut sizes = vec![];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
@@ -433,7 +432,6 @@ impl Layout {
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
-                sizes.push(one * u64::from(block[2]));
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -441,7 +439,8 @@ impl Layout {
                     pitch,
                     rows,
                     depth_pitch: if three_d { depth } else { 1 },
-                    offset: 0,
+                    // Keep the slab size here until offsets are assigned below.
+                    offset: one * u64::from(block[2]),
                     tail: None,
                 });
             }
@@ -451,9 +450,10 @@ impl Layout {
             } else {
                 0
             };
-            for i in (0..first_tail_mip as usize).rev() {
-                mips[i].offset = offset;
-                offset += sizes[i];
+            for mip in mips.iter_mut().rev() {
+                let size = mip.offset;
+                mip.offset = offset;
+                offset += size;
             }
             let micro = if thick {
                 let b = BLOCK_256_3D[element_log2 as usize];

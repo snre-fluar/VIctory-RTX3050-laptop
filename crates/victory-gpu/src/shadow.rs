@@ -2050,6 +2050,11 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available and both slices have at least n bytes.
+        return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+    }
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -2072,6 +2077,48 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+/// Compare 32 bytes at once. Neighbouring chunks can contain one continuous
+/// write, and equal bytes between runs must never be copied back to the title.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |start, len| {
+        if let Some((at, count)) = runs.last_mut()
+            && *at + *count == start
+        {
+            *count += len;
+        } else {
+            runs.push((start, len));
+        }
+    };
+    let mut at = 0;
+    while at + 32 <= now.len() {
+        // SAFETY: both loads are unaligned and wholly inside their slices.
+        let same = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(now.as_ptr().add(at).cast()),
+                _mm256_loadu_si256(was.as_ptr().add(at).cast()),
+            )
+        };
+        let mut changed = !_mm256_movemask_epi8(same) as u32;
+        while changed != 0 {
+            let start = changed.trailing_zeros();
+            let len = (changed >> start).trailing_ones();
+            push(at + start as usize, len as usize);
+            changed &= u32::MAX.checked_shl(start + len).unwrap_or(0);
+        }
+        at += 32;
+    }
+    for i in at..now.len() {
+        if now[i] != was[i] {
+            push(i, 1);
+        }
     }
     runs
 }
@@ -2522,7 +2569,9 @@ mod merge_tests {
     #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
-        for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
+        for changes in [vec![], vec![0], vec![299], (0..300).collect(), (31..289).collect(),
+            (0..300).step_by(2).collect(), vec![7, 8, 9], vec![7, 9],
+            vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
             let mut now = was.clone();
             for &at in &changes {
                 now[at] ^= 0x41;

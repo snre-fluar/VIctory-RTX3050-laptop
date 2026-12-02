@@ -325,7 +325,6 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             }
         }
     }
-    let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
     let mut behind: Vec<(usize, usize)> = Vec::new();
@@ -348,11 +347,14 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
-    let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
+    let mut out: Vec<(usize, u32)> = Vec::new();
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
-    for &i in &order {
+    for (i, selected) in taken.into_iter().enumerate() {
+        if !selected {
+            continue;
+        }
         let Some((r, w)) = reads_writes(&does[i]) else {
             continue;
         };
@@ -360,15 +362,19 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
+        let mut check = |&(j, at): &(usize, u32)| {
             let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
+                return;
             };
             if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                 level = at + 1;
+            }
+        };
+        if writes {
+            out.iter().for_each(check);
+        } else {
+            for &k in &copies {
+                check(&out[k]);
             }
         }
         if writes {
@@ -537,6 +543,25 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
+/// Adjacent ranges can share one CopyBufferRegion when both ends line up.
+fn append_copy<'a>(
+    ranges: &mut Vec<(&'a ID3D12Resource, u64, u64, u64)>,
+    buffer: &'a ID3D12Resource,
+    offset: u64,
+    staging: u64,
+    len: u64,
+) {
+    if let Some((previous, start, at, size)) = ranges.last_mut()
+        && previous.as_raw() == buffer.as_raw()
+        && *start + *size == offset
+        && *at + *size == staging
+    {
+        *size += len;
+    } else {
+        ranges.push((buffer, offset, staging, len));
+    }
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -570,18 +595,27 @@ fn record(
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
-        if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
-        } else {
+        if first && !sources.is_empty() {
+            // What earlier lists' shaders wrote to the source buffers, first
+            // (per-resource UAV barriers avoid draining unrelated GPU work).
+            let uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = sources
+                .iter()
+                .map(|b| D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some((*b).clone())),
+                        }),
+                    },
+                })
+                .collect();
+            list.ResourceBarrier(&uav_barriers);
+            for b in uav_barriers {
+                let uav = std::mem::ManuallyDrop::into_inner(b.Anonymous.UAV);
+                let _ = std::mem::ManuallyDrop::into_inner(uav.pResource);
+            }
+        } else if !first {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
@@ -855,14 +889,13 @@ impl Host {
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 // (Each place once.)
                 if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
+                    append_copy(&mut reads, &op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 }
                 match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::Copy(to, dst) => append_copy(&mut writes, &to.buffer, to.offset(*dst as u64), op.at, len),
+                    To::Buffer(buffer) => append_copy(&mut writes, buffer, 0, op.at, len),
                     To::Slot(..) => {}
                 }
             }
@@ -1209,11 +1242,16 @@ mod tests {
         let was = a_bytes.to_vec();
         let own = host.own_list().unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
+        let mut reads = Vec::new();
+        for (offset, at, len) in [(33, 0, 40), (73, 40, 60), (2000, 256, 100), (5001, 512, 7), (9, 1024, 4)] {
+            append_copy(&mut reads, &a, offset, at, len);
+        }
+        assert_eq!(reads.len(), 4);
         record(
             true,
             &own.list.list,
             &own.between,
-            &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
+            &reads,
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.

@@ -40,21 +40,19 @@ impl Slots {
         })
     }
 
-    fn of(n: usize, mut bits: u64, out: &mut Vec<u32>, which: &impl Fn(u32) -> bool) {
+    fn of(n: usize, mut bits: u64, out: &mut Vec<u32>) {
         while bits != 0 {
             let slot = n as u32 * 64 + bits.trailing_zeros();
             bits &= bits - 1;
-            if which(slot) {
-                out.push(slot);
-            }
+            out.push(slot);
         }
     }
 
-    /// Those that `which` says, in order.
-    fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+    /// Enumerate only the selected bits of each 64-slot word.
+    fn all(&self, mask: u64) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out);
         }
         out
     }
@@ -65,7 +63,7 @@ impl Slots {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
             if bits.load(Acquire) != 0 {
-                Self::of(n, bits.swap(0, AcqRel), &mut out, &|_| true);
+                Self::of(n, bits.swap(0, AcqRel), &mut out);
             }
         }
         out
@@ -2759,13 +2757,16 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.all(|_| true)
+        self.buffers.all(u64::MAX)
     }
 
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
-    pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+    pub(crate) fn buffer_slots_of(&self, part: u32) -> Vec<u32> {
+        const PARTS: u64 = crate::draw::HEAP_ROUND;
+        const { assert!(PARTS < 64 && 64 % PARTS == 0) };
+        let first_part = u64::MAX / ((1 << PARTS) - 1);
+        self.buffers.all(first_part << part)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -5071,8 +5072,77 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
+struct NullTemplates {
+    _heap: ID3D12DescriptorHeap,
+    null_buffer: D3D12_CPU_DESCRIPTOR_HANDLE,
+    null_2d: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+// SAFETY: CPU-only descriptor heap read concurrently by CopyDescriptorsSimple.
+unsafe impl Send for NullTemplates {}
+unsafe impl Sync for NullTemplates {}
+
+fn null_templates(host: &crate::host::Host) -> Option<&'static NullTemplates> {
+    static TEMPLATES: std::sync::OnceLock<Option<NullTemplates>> = std::sync::OnceLock::new();
+    TEMPLATES
+        .get_or_init(|| {
+            // SAFETY: creating a 2-slot CPU-only CBV/SRV/UAV heap and populating two static null SRVs.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+                    .ok()?;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let null_buffer = heap.GetCPUDescriptorHandleForHeapStart();
+                let null_2d = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: null_buffer.ptr + step };
+                let buf_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&buf_desc), null_buffer);
+                let tex_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tex_desc), null_2d);
+                Some(NullTemplates { _heap: heap, null_buffer, null_2d })
+            }
+        })
+        .as_ref()
+}
+
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    if let Some(t) = null_templates(host) {
+        // SAFETY: `at` is a slot of our CBV/SRV/UAV heap and `t.null_buffer` is a valid CPU-only template.
+        unsafe {
+            host.device
+                .CopyDescriptorsSimple(1, at, t.null_buffer, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        return;
+    }
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -5125,6 +5195,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    if let Some(t) = null_templates(host) {
+        // SAFETY: `at` is a slot of our CBV/SRV/UAV heap and `t.null_2d` is a valid CPU-only template.
+        unsafe {
+            host.device
+                .CopyDescriptorsSimple(1, at, t.null_2d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        return;
+    }
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -5906,8 +5984,8 @@ mod tests {
         for slot in [199, 0, 64, 63, 130, 64] {
             set.put(slot);
         }
-        assert_eq!(set.all(|_| true), [0, 63, 64, 130, 199]);
-        assert_eq!(set.all(|slot| slot % 2 == 0), [0, 64, 130]);
+        assert_eq!(set.all(u64::MAX), [0, 63, 64, 130, 199]);
+        assert_eq!(set.all(0x5555_5555_5555_5555), [0, 64, 130]);
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());

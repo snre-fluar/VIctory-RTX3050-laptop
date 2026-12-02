@@ -25,6 +25,17 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+fn paced_interval(requested: Duration) -> Duration {
+    static MINIMUM: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    requested.max(*MINIMUM.get_or_init(|| {
+        std::env::var("VICTORY_BASE_FPS")
+            .ok()
+            .and_then(|fps| fps.trim().parse::<u32>().ok())
+            .filter(|fps| (1..=1000).contains(fps))
+            .map_or(Duration::ZERO, |fps| Duration::from_secs(1) / fps)
+    }))
+}
+
 struct Clock {
     start: Instant,
     interval: Duration,
@@ -49,10 +60,10 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let interval = paced_interval(match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
-    };
+    });
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -105,7 +116,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: paced_interval(SIXTIETH),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();

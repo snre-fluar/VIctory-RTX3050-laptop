@@ -48,6 +48,8 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// First stage excluded by the launcher's shader list.
+    pub(super) skipped_stage: Option<usize>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -119,10 +121,12 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let skipped_stage = super::skipped_stage(&shaders);
         Pending {
             screen,
             scene_input,
             left_out,
+            skipped_stage,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -253,7 +257,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.skipped_stage.is_some() {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {

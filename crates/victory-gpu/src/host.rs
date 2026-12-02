@@ -2883,14 +2883,13 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 /// Whether anything is in the air.
@@ -4675,21 +4674,38 @@ impl Host {
                 }
             }
         }
-        for (shadow, from, len) in looked {
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            if let Some(span) = shadow.card_span(*from, from + len)
-                && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
-            {
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (*from, from + len),
-                    span,
-                    at,
-                    compared: true,
-                    picked: true,
-                });
-                at += span.pieces;
+        if !looked.is_empty() {
+            let mut looked_sorted: Vec<(usize, &Arc<crate::shadow::Shadow>, usize, usize)> = looked
+                .iter()
+                .filter(|(_, _, len)| *len > 0)
+                .map(|(shadow, from, len)| (Arc::as_ptr(shadow) as usize, shadow, *from, *from + *len))
+                .collect();
+            looked_sorted.sort_unstable_by_key(|&(ptr, _, from, _)| (ptr, from));
+            let mut merged_looked: Vec<(&Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(looked_sorted.len());
+            for (ptr, shadow, from, to) in looked_sorted {
+                match merged_looked.last_mut() {
+                    Some((last_shadow, _, last_to)) if Arc::as_ptr(last_shadow) as usize == ptr && from <= *last_to => {
+                        *last_to = (*last_to).max(to);
+                    }
+                    _ => merged_looked.push((shadow, from, to)),
+                }
+            }
+            for (shadow, from, to) in merged_looked {
+                let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+                if let Some(span) = shadow.card_span(from, to)
+                    && twin
+                    && u64::from(at + span.pieces) * 4 <= work.differs.2
+                {
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (from, to),
+                        span,
+                        at,
+                        compared: true,
+                        picked: true,
+                    });
+                    at += span.pieces;
+                }
             }
         }
         work.taken = at;
@@ -4705,25 +4721,46 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first (per-resource
+                    // UAV barriers avoid draining unrelated GPU work).
+                    let mut seen_uav: Vec<usize> = Vec::new();
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        let ptr = Arc::as_ptr(&r.shadow) as usize;
+                        if !seen_uav.contains(&ptr) {
+                            seen_uav.push(ptr);
+                            uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(r.shadow.buffer.clone())),
+                                    }),
+                                },
+                            });
+                        }
+                    }
+                    if !uav_barriers.is_empty() {
+                        list.ResourceBarrier(&uav_barriers);
+                        for b in uav_barriers {
+                            let uav = std::mem::ManuallyDrop::into_inner(b.Anonymous.UAV);
+                            let _ = std::mem::ManuallyDrop::into_inner(uav.pResource);
+                        }
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let mut last_shadow: usize = 0;
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let ptr = Arc::as_ptr(&r.shadow) as usize;
+                        if ptr != last_shadow {
+                            last_shadow = ptr;
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        }
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });

@@ -116,6 +116,7 @@ if ($lowRam -and -not $lowVram) {
 }
 
 if ($lowVram) {
+    $settings.VICTORY_BASE_FPS = '30'
     # 4-6 GB VRAM laptops (e.g. RTX 3050 4 GB): 1080p output with 0.5x own upscaler,
     # auto on-demand mip levels + slot/sampled eviction (with 512px max dim fallback), keep BAR windows
     # off (0) so local VRAM isn't spilled to shared RAM, keep 384 MB card buffers so resource::room()
